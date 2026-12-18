@@ -1,0 +1,128 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.15">
+<POU Name="FB_TrainingTrial" Id="{F595E3C3-F482-4FFD-A72F-C5CFE543AA31}" SpecialFunc="None">
+<Declaration><![CDATA[FUNCTION_BLOCK FB_TrainingTrial
+VAR_INPUT
+    permit, still : BOOL;
+    ac, af, bd, acCmd, afCmd, bdCmd : LREAL;
+    afMin, afMax, bdMin, bdMax, yaw : LREAL;
+    maxVel, maxAcc : ARRAY[1..3] OF LREAL;
+    tqAC, tqAF, tqBD : LREAL;
+    iqAC, iqAF, iqBD : INT;
+END_VAR
+VAR_OUTPUT
+    state : INT; // 0 idle, 1 moving, 2 complete/frozen, 3 invalid/frozen, 4 settling
+    reason, count, savedTrial : DINT;
+    started : ULINT;
+    savedIq : BOOL;
+    vel, usedAmp, origin : ARRAY[1..3] OF LREAL;
+END_VAR
+VAR
+    start, abortRun, acknowledge, iqMapped : BOOL;
+    trial : DINT := 1;
+    amp : ARRAY[1..3] OF LREAL; // AC deg, AF deg, BD mm
+    acLow, acHigh : LREAL; // verified operating window in encoder degrees
+    lowBound, highBound, pos, cmdPos : ARRAY[1..3] OF LREAL;
+    // Arrays remain frozen until the next accepted start.
+    stamp : ARRAY[0..9999] OF ULINT;
+    posAC, posAF, posBD : ARRAY[0..9999] OF LREAL;
+    torqueAC, torqueAF, torqueBD : ARRAY[0..9999] OF LREAL;
+    currentAC, currentAF, currentBD : ARRAY[0..9999] OF INT;
+    startEdge, ackEdge : R_TRIG;
+    nowTick, prevTick : ULINT;
+    scanIndex, settled : DINT;
+    j, k : INT;
+    phase, wave, slope, angle, w, weight, refPosition, gain, gainDot, u : LREAL;
+    yawStart : LREAL;
+END_VAR]]></Declaration>
+<Implementation><ST><![CDATA[
+startEdge(CLK := start);
+ackEdge(CLK := acknowledge);
+nowTick := F_GetTaskTime();
+FOR j := 1 TO 3 DO vel[j] := 0.0; END_FOR;
+pos[1] := ac; pos[2] := af; pos[3] := bd;
+cmdPos[1] := acCmd; cmdPos[2] := afCmd; cmdPos[3] := bdCmd;
+IF ackEdge.Q AND (state >= 2) AND (state <= 3) AND NOT start THEN state := 0; END_IF;
+
+IF startEdge.Q AND (state = 0) THEN
+    reason := 0;
+    lowBound[1] := acLow; highBound[1] := acHigh;
+    lowBound[2] := afMin; highBound[2] := afMax;
+    lowBound[3] := bdMin; highBound[3] := bdMax;
+    IF NOT permit OR NOT still OR abortRun THEN reason := 1; END_IF;
+    IF (trial < 1) OR (trial > 12) THEN reason := 2; END_IF;
+    FOR j := 1 TO 3 DO
+        // Bounds include the derivatives of the 10 s envelope (velocity <1.14 A,
+        // acceleration <1.72 A for the normalized five harmonics).
+        IF NOT ((amp[j]*1.15 < maxVel[j]) AND (amp[j]*1.73 < maxAcc[j])) THEN
+            reason := 9;
+        END_IF;
+        IF NOT ((amp[j] > 0.0) AND (cmdPos[j]-amp[j] > lowBound[j])
+            AND (cmdPos[j]+amp[j] < highBound[j]) AND (pos[j] > lowBound[j])
+            AND (pos[j] < highBound[j])) THEN reason := 3; END_IF;
+    END_FOR;
+    IF reason = 0 THEN
+        origin := cmdPos; usedAmp := amp; yawStart := yaw;
+        savedTrial := trial; savedIq := iqMapped;
+        started := nowTick; prevTick := nowTick; count := 0; scanIndex := 0; settled := 0;
+        state := 1;
+    ELSE
+        state := 3; count := 0;
+    END_IF;
+END_IF;
+
+IF (state = 1) OR (state = 4) THEN
+    IF abortRun OR NOT permit THEN reason := 4;
+    ELSIF (scanIndex > 0) AND (nowTick - prevTick <> 10000) THEN reason := 5;
+    ELSIF ABS(yaw-yawStart) > 0.1 THEN reason := 6;
+    END_IF;
+    FOR j := 1 TO 3 DO
+        IF NOT ((pos[j] > lowBound[j]) AND (pos[j] < highBound[j])
+            AND (cmdPos[j] > lowBound[j]) AND (cmdPos[j] < highBound[j])) THEN reason := 7; END_IF;
+    END_FOR;
+    IF reason <> 0 THEN state := 3; END_IF;
+    prevTick := nowTick;
+END_IF;
+
+IF state = 1 THEN
+    // Raised-cosine envelope outside the single full-amplitude measurement period.
+    gain := 1.0; gainDot := 0.0;
+    IF scanIndex < 10000 THEN
+        u := DINT_TO_LREAL(scanIndex)*0.0001;
+        gain := 0.5*(1.0-COS(3.141592653589793*u));
+        gainDot := 0.1570796326794897*SIN(3.141592653589793*u);
+    ELSIF scanIndex >= 20000 THEN
+        u := DINT_TO_LREAL(scanIndex-20000)*0.0001;
+        gain := 0.5*(1.0+COS(3.141592653589793*u));
+        gainDot := -0.1570796326794897*SIN(3.141592653589793*u);
+    END_IF;
+    FOR j := 1 TO 3 DO
+        wave := 0.0; slope := 0.0;
+        FOR k := 1 TO 5 DO
+            w := INT_TO_LREAL(k)*0.6283185307179586;
+            phase := 6.283185307179586 * DINT_TO_LREAL((savedTrial*(j+2*k)+j*k*k) MOD 13)/13.0;
+            angle := w*DINT_TO_LREAL(scanIndex)*0.001+phase;
+            weight := 1.0/(INT_TO_LREAL(k*k)*1.463611111111111);
+            wave := wave + weight*SIN(angle);
+            slope := slope + weight*w*COS(angle);
+        END_FOR;
+        refPosition := origin[j] + usedAmp[j]*gain*wave;
+        vel[j] := usedAmp[j]*(gain*slope+gainDot*wave) + (refPosition-cmdPos[j]);
+    END_FOR;
+    IF (scanIndex >= 10000) AND (scanIndex < 20000) THEN
+        stamp[count] := nowTick;
+        posAC[count] := ac; posAF[count] := af; posBD[count] := bd;
+        torqueAC[count] := tqAC; torqueAF[count] := tqAF; torqueBD[count] := tqBD;
+        currentAC[count] := iqAC; currentAF[count] := iqAF; currentBD[count] := iqBD;
+        count := count + 1;
+    END_IF;
+    scanIndex := scanIndex+1;
+    IF scanIndex >= 30000 THEN state := 4; END_IF;
+ELSIF state = 4 THEN
+    scanIndex := scanIndex+1;
+    IF still THEN settled := settled+1; ELSE settled := 0; END_IF;
+    IF settled >= 200 THEN state := 2;
+    ELSIF scanIndex > 35000 THEN reason := 8; state := 3;
+    END_IF;
+END_IF;
+]]></ST></Implementation></POU></TcPlcObject>
